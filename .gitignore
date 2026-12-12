@@ -21,6 +21,14 @@ sweep_*/
 
 # Generated simulation and postprocessing results
 outputs/
+*.npz
+*.mp4
+*.gif
+*.pending.pdf
+*.pending.mp4
+/figures/
+/animations/
+/snapshots/
 
 # Jupyter temporary files
 .ipynb_checkpoints/

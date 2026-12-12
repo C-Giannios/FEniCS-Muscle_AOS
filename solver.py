@@ -49,6 +49,9 @@ class Params:
     # Actuation
     d0: float = 0.1
     T: float = 5.0
+    bc_mode: str = "original"
+    distal_length: float = 1.0
+    distal_amplitude: float = 0.05
     # Time stepping
     dt: float = 0.02
     t_end: float = 15.0
@@ -71,7 +74,22 @@ def wall_displacement(t: float, p: Params) -> float:
     return 0.0
 
 
+def distal_profile(y, length):
+    """Smooth longitudinal profile on 0 <= y <= length, zero above it."""
+    s = np.clip(np.asarray(y) / length, 0.0, 1.0)
+    return 1.0 - 3.0 * s**2 + 2.0 * s**3
+
+
 def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
+    if p.bc_mode not in ("original", "distal_longitudinal"):
+        raise ValueError("Only original and distal_longitudinal BCs are implemented")
+    if p.bc_mode == "distal_longitudinal":
+        if not (np.isfinite(p.distal_length) and 0 < p.distal_length < mesh_gen.H):
+            raise ValueError("distal_length must lie strictly between 0 and H")
+        if not np.isfinite(p.distal_amplitude) or p.T <= 0:
+            raise ValueError("Use a finite distal amplitude and positive T")
+        if p.d0 != 0:
+            raise ValueError("Set d0=0 for Test B: the original actuated wall is fixed")
     if p.lambda_coupling != 0.0:
         raise ValueError(
             "The current strain-coupled model requires lambda_coupling=0. "
@@ -144,6 +162,13 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
 
     bc_act_u = fem.dirichletbc(d_const, dofs_act_u, V)
     bc_fix_u = fem.dirichletbc(zero_vec, dofs_fix_u, V)
+    if p.bc_mode == "distal_longitudinal":
+        # Prescribe the whole tagged wall with one continuous nodal function.
+        # This avoids overlapping constraints at y=distal_length.
+        distal_u = fem.Function(V)
+        distal_u.x.array[:] = 0.0
+        bc_act_u = fem.dirichletbc(zero_vec, dofs_act_u, V)
+        bc_fix_u = fem.dirichletbc(distal_u, dofs_fix_u)
     bcs_u = [bc_act_u, bc_fix_u]
 
     # ------------------------------------------------------------------
@@ -306,6 +331,11 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
     for step in range(1, nsteps + 1):
         t = step * p.dt
         d_const.value[1] = wall_displacement(t, p)
+        if p.bc_mode == "distal_longitudinal":
+            amplitude = p.distal_amplitude * np.sin(np.pi*t/p.T) if t <= p.T else 0.0
+            distal_u.interpolate(lambda x: np.vstack((
+                np.zeros(x.shape[1]), amplitude * distal_profile(x[1], p.distal_length))))
+            distal_u.x.scatter_forward()
 
         problem_u = LinearProblem(
             a_u, L_u, bcs=bcs_u,
