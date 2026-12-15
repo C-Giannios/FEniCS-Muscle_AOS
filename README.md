@@ -2,31 +2,38 @@
 
 A 2D FEniCSx (dolfinx) finite-element simulation of a contractile active
 nematic field embedded in an isotropic linear-elastic solid, on a
-triangle-plus-rectangle domain, actuated by a time-dependent wall
+parallelogram domain, actuated by a time-dependent wall
 displacement.
 
 ## Geometry
 
-A 45-45-90 right triangle glued to a long rectangle along one leg, with the
-right-angle vertex at the origin:
+The `G3_anatomical_pennation` parallelogram has four vertices in solver coordinates:
 
-- `A = (0, 0)` — 90° vertex, on the rectangle's near edge
-- `B = (L, 0)` — 45° vertex, on the rectangle's near edge
-- `C = (0, -L)` — 45° vertex, the free tip (sharp point of the whole shape)
-- Rectangle: `x in [0, L]`, `y in [0, H]`, `H >> L` (default `H = 5L`)
+- `C = (0, -SLANT)` is the refined acute corner.
+- `B = (L, 0)` is the lower endpoint of the fixed wall.
+- `P3 = (L, H)` is the second acute corner.
+- `P4 = (0, H - SLANT)` is the upper endpoint of the actuated wall.
 
-`A` lies exactly on the straight segment between `(0, H)` and `C` (both on
-`x = 0`), so the union of the triangle and rectangle is a single
-simply-connected quadrilateral `C -> B -> (L,H) -> (0,H) -> C` — one Gmsh
-plane surface, no boolean fragment/union needed.
+The anatomical reference uses a 222 mm belly, a 39 mm fascicle and 30°
+pennation. The projected thickness is `39 * sin(30°) = 19.5 mm`, giving an
+aspect ratio of `222 / 19.5 ≈ 11.3846`. With computational thickness `L = 1`,
+the 30° model pennation gives `SLANT = L / tan(30°) ≈ 1.7321`.
+Setting `H = ASPECT_RATIO * L - SLANT ≈ 9.6526` preserves the full longitudinal
+extent `H + SLANT`. Both vertical walls have length `H`.
+
+Both free edges rise by `SLANT` across thickness `L`. Their angle from the
+solver x-axis is 60°, parallel to the initial director and 30° from the
+longitudinal y-axis. The horizontal view `X = H - y`, `Y = x` shows this
+nematic axis at −30°. The reference dimensions set the aspect ratio, while
+the model pennation sets the slants and initial orientation.
 
 Boundary tags:
 
 | tag        | edge(s)                                  | role                        |
 |------------|-------------------------------------------|-----------------------------|
-| `actuated` | `(0,H) -> C`, length `H+L`                 | moving wall (Dirichlet)     |
-| `fixed`    | `B -> (L,H)`                               | fixed wall (Dirichlet u=0)  |
-| `free`     | hypotenuse `C -> B` and far edge `(L,H)->(0,H)` | traction-free (Neumann) |
+| `actuated` | `P4 -> C`, length `H`                     | moving wall (Dirichlet)     |
+| `fixed`    | `B -> P3`, length `H`                     | fixed wall (Dirichlet u=0)  |
+| `free`     | `C -> B` and `P3 -> P4`                   | traction-free (Neumann)     |
 
 The mesh is refined near the tip `C` with a Gmsh `Distance` + `Threshold`
 field (see `mesh_gen.py` for the exact target sizes).
@@ -92,17 +99,18 @@ $$
 
 i.e. corotation rotates the director's phase `2θ` at rate `-2λw` — the two
 scalar components decouple into two Helmholtz-type problems (no tensor
-solve needed). The uncoupled bulk equilibrium `S=1` matches the 45° anchoring
-`(Qxx,Qxy)=(0,1)` exactly.
+solve needed). The initial and anchored tensors have magnitude `S=1`, the
+uncoupled bulk equilibrium magnitude.
 
 ### Boundary / initial conditions
 
 - **Mechanics**: `u = (0, d(t))` on `actuated` (uniform translation, so the
   edge stays straight); `u = 0` on `fixed`; traction-free on `free`.
   `d(t) = d0 · sin(πt/T)` for `t ∈ [0,T]`, `0` afterward.
-- **Nematic**: `(Qxx,Qxy) = (0,1)` (45° anchoring) on both `actuated` and
-  `fixed`; homogeneous Neumann on `free`.
-- **Initial**: `u(x,0)=0`, `Q(x,0)=(0,1)` uniform.
+- **Nematic**: `(Qxx,Qxy) = (-1/2, √3/2)` (60° from solver x, 30° anatomical
+  pennation) on both `actuated` and `fixed`. The `free` edges have homogeneous
+  Neumann conditions.
+- **Initial**: `u(x,0)=0` and uniform `Q` equal to the prescribed wall tensor.
 
 ## Numerical scheme
 

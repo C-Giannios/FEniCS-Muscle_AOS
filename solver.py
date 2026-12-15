@@ -15,11 +15,13 @@ Each time step:
 The corotation implementation is retained, but lambda_coupling must be zero
 in the current model.
 
-All physical parameters are passed in via a Params dataclass (see
-run_simulation.py) so this module has no hard-coded constants.
+Material and loading parameters are passed in via Params (see
+run_simulation.py). The initial Q and hard anchoring are defined here.
 """
 from dataclasses import asdict, dataclass, field
 import json
+import math
+
 import numpy as np
 import ufl
 import basix.ufl
@@ -29,6 +31,18 @@ from dolfinx import fem, io
 from dolfinx.fem.petsc import LinearProblem
 
 import mesh_gen
+
+
+INITIAL_ORDER = 1.0
+INITIAL_DIRECTOR_RAD = math.pi / 2 - mesh_gen.PENNATION_RAD
+INITIAL_Q = (INITIAL_ORDER * math.cos(2 * INITIAL_DIRECTOR_RAD),
+             INITIAL_ORDER * math.sin(2 * INITIAL_DIRECTOR_RAD))
+HARD_ANCHORING = {
+    "type": "hard",
+    "preferred_q": list(INITIAL_Q),
+    "strength": None,
+    "boundary_tags": [mesh_gen.TAG_ACTUATED, mesh_gen.TAG_FIXED],
+}
 
 
 @dataclass
@@ -172,15 +186,13 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
     bcs_u = [bc_act_u, bc_fix_u]
 
     # ------------------------------------------------------------------
-    # Boundary conditions -- nematic (both walls anchored at 45 deg)
+    # Boundary conditions -- nematic (both walls anchored to the initial Q)
     # ------------------------------------------------------------------
-    dofs_act_Q = fem.locate_dofs_topological(QS, fdim, actuated_facets)
-    dofs_fix_Q = fem.locate_dofs_topological(QS, fdim, fixed_facets)
-
-    Q_anchor = fem.Constant(mesh, PETSc.ScalarType((0.0, 1.0)))
-    bc_act_Q = fem.dirichletbc(Q_anchor, dofs_act_Q, QS)
-    bc_fix_Q = fem.dirichletbc(Q_anchor, dofs_fix_Q, QS)
-    bcs_Q = [bc_act_Q, bc_fix_Q]
+    Q_anchor = fem.Constant(mesh, PETSc.ScalarType(HARD_ANCHORING["preferred_q"]))
+    bcs_Q = []
+    for tag in HARD_ANCHORING["boundary_tags"]:
+        dofs = fem.locate_dofs_topological(QS, fdim, facet_tags.find(tag))
+        bcs_Q.append(fem.dirichletbc(Q_anchor, dofs, QS))
 
     # ------------------------------------------------------------------
     # State functions
@@ -189,8 +201,8 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
     u_n.x.array[:] = 0.0
 
     Q_n = fem.Function(QS, name="Q")
-    Q_n.sub(0).interpolate(lambda x: np.zeros(x.shape[1]))
-    Q_n.sub(1).interpolate(lambda x: np.ones(x.shape[1]))
+    Q_n.sub(0).interpolate(lambda x: np.full(x.shape[1], INITIAL_Q[0]))
+    Q_n.sub(1).interpolate(lambda x: np.full(x.shape[1], INITIAL_Q[1]))
     Q_n.x.scatter_forward()
 
     dt_c = fem.Constant(mesh, PETSc.ScalarType(p.dt))
@@ -277,6 +289,11 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
         parameters["outdir"] = os.fspath(p.outdir)
         parameters["L"] = mesh_gen.L
         parameters["epsilon0"] = p.d0 / (2.0 * mesh_gen.L)
+        parameters["initial_q"] = list(INITIAL_Q)
+        parameters["initial_S"] = INITIAL_ORDER
+        parameters["initial_pennation_deg"] = mesh_gen.PENNATION_DEG
+        parameters["initial_director_deg"] = math.degrees(INITIAL_DIRECTOR_RAD)
+        parameters["anchoring"] = HARD_ANCHORING
         with open(os.path.join(p.outdir, "parameters.json"), "w", encoding="utf-8") as f:
             json.dump(parameters, f, indent=2)
             f.write("\n")

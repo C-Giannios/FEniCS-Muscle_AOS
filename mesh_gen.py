@@ -1,24 +1,24 @@
 """
-mesh_gen.py -- Gmsh Python API mesh generator for the triangle+rectangle
+mesh_gen.py -- Gmsh Python API mesh generator for the parallelogram
 "active nematic in an elastic solid" domain.
 
-Geometry (right-angle vertex at the origin):
-    A = (0, 0)      90 deg vertex, on the rectangle's near edge
-    B = (L, 0)      45 deg vertex, on the rectangle's near edge
-    C = (0, -L)     45 deg vertex, the free tip (sharp point)
-    Rectangle: x in [0, L], y in [0, H],  H >> L
+Geometry (G3_anatomical_pennation):
+    C = (0, -SLANT)     refined acute corner
+    B = (L, 0)
+    P3 = (L, H)     second acute corner
+    P4 = (0, H - SLANT)
 
-A lies on the straight segment between (0, H) and C (both on x = 0), so the
-union of the triangle {A, B, C} and the rectangle [0, L] x [0, H] is the
-simply-connected quadrilateral
-
-    C -> B -> (L, H) -> (0, H) -> C
+H is each vertical wall's length. The full domain spans y in [-SLANT, H],
+giving a longitudinal extent of H + SLANT and a ratio of (H + SLANT) / L.
+Both free edges rise by SLANT over width L, parallel to the initial director.
 
 Boundary physical groups:
-    actuated : (0, H) -> C     length H + L, the moving wall
-    fixed    : B -> (L, H)     the fixed wall
-    free     : C -> B (hypotenuse) and (L, H) -> (0, H) (far short edge)
+    actuated : P4 -> C     the moving wall
+    fixed    : B -> P3     the fixed wall
+    free     : C -> B and P3 -> P4
 """
+import math
+
 import gmsh
 from mpi4py import MPI
 from dolfinx.io import gmshio, XDMFFile
@@ -26,8 +26,26 @@ from dolfinx.io import gmshio, XDMFFile
 # ---------------------------------------------------------------------------
 # Geometry / mesh-size parameters -- tune here
 # ---------------------------------------------------------------------------
-L = 1.0                    # triangle leg length / rectangle width
-H = 5.0 * L                 # rectangle height (H >> L)
+GEOMETRY_VERSION = "G3_anatomical_pennation"
+L = 1.0                     # computational thickness
+BELLY_LENGTH_MM = 222.0
+FASCICLE_LENGTH_MM = 39.0
+REFERENCE_PENNATION_DEG = 30.0
+THICKNESS_MM = FASCICLE_LENGTH_MM * math.sin(math.radians(REFERENCE_PENNATION_DEG))
+ASPECT_RATIO = BELLY_LENGTH_MM / THICKNESS_MM
+
+# The anatomical reference fixes the aspect ratio. The model angle sets the slants.
+PENNATION_DEG = REFERENCE_PENNATION_DEG
+PENNATION_RAD = math.radians(PENNATION_DEG)
+SLANT = L / math.tan(PENNATION_RAD)
+H = ASPECT_RATIO * L - SLANT  # vertical wall length; total extent is H + SLANT
+
+ANATOMICAL_REFERENCE = {
+    "belly_length_mm": BELLY_LENGTH_MM,
+    "fascicle_length_mm": FASCICLE_LENGTH_MM,
+    "pennation_deg": REFERENCE_PENNATION_DEG,
+    "thickness_mm": THICKNESS_MM,
+}
 
 LC_TIP = L / 60.0           # target element size near the tip
 LC_BULK = L / 20.0          # target element size in the bulk
@@ -56,14 +74,14 @@ def build_mesh(comm: MPI.Comm = MPI.COMM_WORLD, verbose: bool = False):
     if comm.rank == 0:
         gmsh.model.add("muscle_domain")
 
-        C = gmsh.model.geo.addPoint(0.0, -L, 0.0, LC_BULK)
+        C = gmsh.model.geo.addPoint(0.0, -SLANT, 0.0, LC_BULK)
         B = gmsh.model.geo.addPoint(L, 0.0, 0.0, LC_BULK)
         P3 = gmsh.model.geo.addPoint(L, H, 0.0, LC_BULK)
-        P4 = gmsh.model.geo.addPoint(0.0, H, 0.0, LC_BULK)
+        P4 = gmsh.model.geo.addPoint(0.0, H - SLANT, 0.0, LC_BULK)
 
-        l_hyp = gmsh.model.geo.addLine(C, B)      # free: hypotenuse
+        l_hyp = gmsh.model.geo.addLine(C, B)      # free: lower slanted edge
         l_fixed = gmsh.model.geo.addLine(B, P3)   # fixed wall
-        l_top = gmsh.model.geo.addLine(P3, P4)    # free: far short edge
+        l_top = gmsh.model.geo.addLine(P3, P4)    # free: upper slanted edge
         l_act = gmsh.model.geo.addLine(P4, C)     # actuated wall
 
         loop = gmsh.model.geo.addCurveLoop([l_hyp, l_fixed, l_top, l_act])
