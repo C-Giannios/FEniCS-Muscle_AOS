@@ -11,6 +11,7 @@ import numpy as np
 
 
 SCHEMA_VERSION = 1
+WEAK_ANCHORING_STAGE = "G4_weak_anchoring"
 FRAME_FIELDS = ("u", "Qxx", "Qxy", "theta", "S", "von_mises")
 SOLVER_PARAMETERS = (
     "E", "nu", "xi", "A", "K", "Gamma", "gamma", "zeta_eff", "lambda_coupling",
@@ -180,6 +181,12 @@ def _number(value):
     return f"{value:g}".replace("-", "m").replace(".", "p").replace("+", "")
 
 
+def sweep_case_name(beta):
+    if beta is None:
+        return "hard_anchoring"
+    return "beta_0_free" if beta == 0 else f"beta_{_number(beta)}"
+
+
 def _case_name(label, parameters, anchoring, digest, initial_q=None):
     epsilon = parameters["d0"] / (2 * parameters["L"])
     amplitude = (f"eps_{_number(epsilon)}" if parameters["bc_mode"] == "original"
@@ -258,11 +265,14 @@ def _verify_parameters(metadata):
 def _verify_managed(raw, metadata, coords, saved_mesh, frames, boundary):
     workflow = metadata["workflow"]
     identity = workflow["identity"]
+    anchoring = identity["anchoring"]
     if (workflow["schema_version"] != SCHEMA_VERSION or workflow["id"] != _identity_digest(identity)
             or any(metadata.get(key) != value for key, value in identity["parameters"].items())
             or set(identity["parameters"]) != set(SOLVER_PARAMETERS) | {"L"}
             or metadata["geometry"] != identity["geometry"]
-            or metadata["anchoring"] != identity["anchoring"]
+            or any(metadata["anchoring"].get(key) != value for key, value in anchoring.items())
+            or metadata.get("anchoring_mode", anchoring["type"]) != anchoring["type"]
+            or metadata.get("W_anch", anchoring["strength"]) != anchoring["strength"]
             or metadata.get("initial_q", identity["initial_q"]) != identity["initial_q"]
             or identity["mesh_digest"] != _mesh_digest(*saved_mesh)):
         raise ValueError("Saved run identity does not match its parameters or mesh")
@@ -280,15 +290,37 @@ def _verify_managed(raw, metadata, coords, saved_mesh, frames, boundary):
     initial = np.column_stack((frames[0]["Qxx"], frames[0]["Qxy"]))
     if not np.allclose(initial, identity["initial_q"], atol=1e-10, rtol=0):
         raise ValueError("Initial Q snapshot does not match the saved run identity")
-    if identity["anchoring"]["type"] == "hard":
-        anchored = np.unique(edges[np.isin(tags, identity["anchoring"]["boundary_tags"])])
-        qxx, qxy = identity["anchoring"]["preferred_q"]
+    if anchoring["type"] == "hard":
+        anchored = np.unique(edges[np.isin(tags, anchoring["boundary_tags"])])
+        qxx, qxy = anchoring["preferred_q"]
         if not len(anchored) or any(
             not (np.allclose(frame["Qxx"][anchored], qxx, atol=1e-9, rtol=0)
                  and np.allclose(frame["Qxy"][anchored], qxy, atol=1e-9, rtol=0))
             for frame in frames[1:]
         ):
             raise ValueError("Saved boundary Q does not match the declared hard anchoring")
+    return edges, tags
+
+
+def _legacy_wall_facets(coords, boundary, width):
+    """Recover the lateral walls only when both vertical sides are unambiguous."""
+    if not np.allclose([coords[:, 0].min(), coords[:, 0].max()], [0, width], atol=1e-10, rtol=0):
+        return {}
+    walls = {}
+    for wall, x in (("actuated", 0), ("fixed", width)):
+        at_wall = np.isclose(coords[:, 0], x, atol=1e-10, rtol=0)
+        edges = boundary[at_wall[boundary].all(axis=1)]
+        if not len(edges):
+            return {}
+        intervals = np.sort(coords[edges, 1], axis=1)
+        intervals = intervals[np.argsort(intervals[:, 0])]
+        y = coords[at_wall, 1]
+        if (not np.allclose(intervals[1:, 0], intervals[:-1, 1], atol=1e-10, rtol=0)
+                or not np.allclose([intervals[0, 0], intervals[-1, 1]], [y.min(), y.max()],
+                                   atol=1e-10, rtol=0)):
+            return {}
+        walls[wall] = edges
+    return walls
 
 
 def _verified_run(raw, *, status="finished"):
@@ -303,7 +335,10 @@ def _verified_run(raw, *, status="finished"):
     boundary = boundary_edges(triangles)
     managed = "workflow" in metadata
     if managed:
-        _verify_managed(raw, metadata, coords, saved_mesh, frames, boundary)
+        from mesh_gen import TAG_ACTUATED, TAG_FIXED
+
+        edges, tags = _verify_managed(raw, metadata, coords, saved_mesh, frames, boundary)
+        wall_facets = {"actuated": edges[tags == TAG_ACTUATED], "fixed": edges[tags == TAG_FIXED]}
         saved = metadata["geometry"]
         geometry = _geometry(*saved_mesh, version=saved["version"], height=saved["H"],
                              mesh_targets=saved["mesh_targets"])
@@ -315,6 +350,7 @@ def _verified_run(raw, *, status="finished"):
                 raise ValueError(f"Saved geometry metadata differs from the mesh for {key}")
     else:
         geometry = _geometry(*saved_mesh)
+        wall_facets = _legacy_wall_facets(coords, boundary, metadata["L"])
     if not np.isclose(geometry["L"], metadata["L"], atol=1e-12, rtol=0):
         raise ValueError("Saved thickness differs from the actual mesh")
     anchoring = metadata.get("anchoring") or {"type": "Unavailable (legacy metadata)"}
@@ -322,7 +358,8 @@ def _verified_run(raw, *, status="finished"):
         anchoring = {"type": anchoring}
     return dict(raw=raw, label=metadata.get("case_label", raw.name), metadata=metadata,
                 geometry=geometry, anchoring=anchoring, coords=coords, triangles=triangles,
-                boundary=boundary, frames=frames, times=times)
+                model_stage=metadata.get("model_stage", geometry["version"]),
+                boundary=boundary, wall_facets=wall_facets, frames=frames, times=times)
 
 
 def open_saved_run(path, output_root):
@@ -339,43 +376,84 @@ def open_saved_run(path, output_root):
         fingerprint = _identity_digest({"source": str(raw), "parameters": result["metadata"],
                                         "mesh": _mesh_digest(result["coords"], result["triangles"])})
         name = _case_name(result["label"], result["metadata"], "imported", fingerprint)
-        directory = root / _slug(result["geometry"]["version"]) / name
+        directory = root / _slug(result["model_stage"]) / name
     return dict(result, output=directory)
 
 
-def run_or_reuse(output_root, label, revision, params, mesh_bundle, model, *, execute):
+def run_or_reuse(output_root, label, revision, params, mesh_bundle, model, *, execute, case_root=None):
     """Resolve one immutable raw run by full identity, optionally invoking the solver."""
     import mesh_gen
     from solver import HARD_ANCHORING, INITIAL_Q, run
 
     geometry = model["geometry"]
-    parameters = {key: value for key, value in asdict(params).items() if key != "outdir"}
+    parameter_values = asdict(params)
+    parameters = {key: parameter_values[key] for key in SOLVER_PARAMETERS}
     parameters["L"] = float(mesh_gen.L)
     _steps(parameters)
+    anchoring = params.anchoring_metadata()
+    # Keep the original hard-run identity. The added hard-mode metadata is descriptive.
+    identity_anchoring = HARD_ANCHORING if params.anchoring_mode == "hard" else anchoring
+    stage = geometry["version"] if params.anchoring_mode == "hard" else WEAK_ANCHORING_STAGE
     identity = dict(parameters=parameters, geometry=geometry, initial_q=list(INITIAL_Q),
-                    anchoring=HARD_ANCHORING, mesh_digest=_mesh_digest(model["coords"], model["triangles"]),
+                    anchoring=identity_anchoring, mesh_digest=_mesh_digest(model["coords"], model["triangles"]),
                     facet_digest=_facet_digest(model["coords"], model["tagged_edges"], model["tags"]))
     digest = _identity_digest(identity)
-    name = _case_name(label, parameters, HARD_ANCHORING["type"], digest, INITIAL_Q)
+    anchoring_name = anchoring["type"]
+    if params.anchoring_mode == "weak":
+        beta = anchoring["beta"]
+        anchoring_name = f"weak_beta_{_number(beta)}" if beta is not None else f"weak_W_{_number(params.W_anch)}"
+    managed_name = _case_name(label, parameters, anchoring_name, digest, INITIAL_Q)
+    managed_root = Path(output_root).resolve() / _slug(stage)
+    base = managed_root / managed_name if case_root is None else Path(case_root).resolve()
+    directory = base
     if revision:
-        name += f"_rev_{_slug(revision)}"
-    directory = Path(output_root).resolve() / _slug(geometry["version"]) / name
-    raw = directory / "raw"
-    if raw.exists():
+        directory = base.with_name(f"{base.name}_rev_{_slug(revision)}")
+    sweep_reuse = case_root is not None and not revision
+    candidates = [directory]
+    if sweep_reuse:
+        candidates.extend(sorted(base.parent.glob(f"{base.name}_rev_*")))
+        for root, name in ((base, digest[:12]), (managed_root, managed_name)):
+            candidates.append(root / name)
+            candidates.extend(sorted(root.glob(f"{name}_rev_*")))
+    running = []
+    for candidate in dict.fromkeys(candidates):
+        saved_raw = candidate / "raw"
+        if not saved_raw.exists():
+            continue
         try:
-            existing = _verified_run(raw)
+            if sweep_reuse:
+                status = _read_json(saved_raw / "experiment_status.json").get("status")
+                if status == "running":
+                    running.append(saved_raw)
+                if status in {"running", "incomplete"}:
+                    continue
+                if status == "finished":
+                    saved_workflow = _read_json(saved_raw / "parameters.json").get("workflow", {})
+                    if saved_workflow.get("id") != digest:
+                        continue
+            existing = _verified_run(saved_raw)
             if (existing["metadata"].get("workflow", {}).get("identity") != identity
                     or not _same_mesh(existing["coords"], existing["triangles"],
                                       model["coords"], model["triangles"])):
                 raise ValueError("Current mesh, parameters, initial Q or anchoring differ")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
-            raise ValueError(f"Existing raw data at {raw} cannot be reused. Set a new REVISION "
-                             f"to run separately. Verification: {error}") from error
-        return dict(existing, output=directory)
+            raise ValueError(f"Existing raw data at {saved_raw} cannot be reused. "
+                             f"Verification: {error}") from error
+        return dict(existing, output=candidate)
     if not execute:
-        print(f"No managed run at {raw}. Set LOAD_RUN or enable RUN_SIMULATION.")
+        print(f"No completed compatible run for {directory}. Set LOAD_RUN or enable RUN_SIMULATION.")
         return None
+    if running:
+        raise ValueError(f"A matching simulation is marked running at {running[0]}")
+    if sweep_reuse:
+        # A separate revision preserves existing raw runs at this strength.
+        attempt = 2
+        while (directory / "raw").exists():
+            revision = str(attempt)
+            directory = base.with_name(f"{base.name}_rev_{revision}")
+            attempt += 1
 
+    raw = directory / "raw"
     raw.mkdir(parents=True, exist_ok=False)
     started = _timestamp()
     status_path = raw / "experiment_status.json"
@@ -385,7 +463,7 @@ def run_or_reuse(output_root, label, revision, params, mesh_bundle, model, *, ex
         run(replace(params, outdir=str(raw)), mesh=mesh, cell_tags=cell_tags, facet_tags=facet_tags)
         metadata_path = raw / "parameters.json"
         metadata = _read_json(metadata_path)
-        metadata.update(case_label=label, geometry=geometry,
+        metadata.update(case_label=label, geometry=geometry, model_stage=stage,
                         zeta=params.gamma + params.zeta_eff,
                         workflow=dict(schema_version=SCHEMA_VERSION, id=digest, identity=identity,
                                       revision=revision, started_at=started))
@@ -399,3 +477,34 @@ def run_or_reuse(output_root, label, revision, params, mesh_bundle, model, *, ex
                                       stopped_at=_timestamp(), error=str(error)))
         raise
     return dict(result, output=directory)
+
+
+def run_anchoring_sweep(output_root, label, params, mesh_bundle, model, beta_values, *,
+                       include_hard, execute):
+    """Vary only the orientational boundary condition on a shared reference mesh."""
+    from mesh_gen import L
+
+    betas = sorted(float(beta) for beta in beta_values)
+    if not betas or not all(np.isfinite(beta) and beta >= 0 for beta in betas):
+        raise ValueError("BETA_VALUES must contain finite, nonnegative strengths")
+    names = [sweep_case_name(beta) for beta in betas]
+    if len(set(names)) != len(names):
+        raise ValueError("Use distinct strengths with distinct case names in BETA_VALUES")
+    if params.bc_mode != "original" or params.zeta_eff != 0:
+        raise ValueError("The anchoring comparison requires original mechanical BCs and zeta_eff = 0")
+    if not (np.isfinite(params.K) and params.K > 0):
+        raise ValueError("The beta sweep requires a finite, positive Frank K")
+    cases = {name: replace(params, anchoring_mode="free" if beta == 0 else "weak",
+                           W_anch=beta * params.K / L)
+             for name, beta in zip(names, betas)}
+    if include_hard:
+        cases[sweep_case_name(None)] = replace(params, anchoring_mode="hard", W_anch=0.0)
+    directory = Path(output_root).resolve() / f"{_slug(label)}_G4_anchoring_sweep"
+    saved = {}
+    for name, case in cases.items():
+        print(f"Anchoring sweep | {name}")
+        result = run_or_reuse(output_root, label, "", case, mesh_bundle, model,
+                              execute=execute, case_root=directory / name)
+        if result is not None:
+            saved[name] = result["raw"]
+    return directory, list(cases), saved

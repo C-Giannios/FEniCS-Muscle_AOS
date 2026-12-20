@@ -7,6 +7,7 @@ Usage:
     python run_simulation.py --d0 0                   # sanity check 2
 """
 import argparse
+from pathlib import Path
 
 import mesh_gen
 from solver import Params, run
@@ -58,7 +59,9 @@ def parse_args():
     p.add_argument("--dt", type=float, default=0.02, help="time step")
     p.add_argument("--t_end", type=float, default=15.0, help="total simulated time")
     p.add_argument("--save_every", type=int, default=5, help="save every N steps")
-    p.add_argument("--outdir", type=str, default="output", help="output directory")
+    p.add_argument("--outdir", type=Path, help="explicit directory for raw solver output")
+    p.add_argument("--anchoring_mode", choices=("hard", "weak", "free"), default="hard")
+    p.add_argument("--W_anch", type=float, default=0.05, help="surface coefficient for weak anchoring")
     p.add_argument(
         "--lambda_coupling",
         type=float,
@@ -101,10 +104,12 @@ def main():
         gamma=args.gamma, zeta_eff=zeta_eff,
         d0=d0, T=args.T,
         dt=args.dt, t_end=args.t_end, save_every=args.save_every,
-        outdir=args.outdir,
+        outdir=str(args.outdir or Path("output")),
         lambda_coupling=args.lambda_coupling,
+        anchoring_mode=args.anchoring_mode, W_anch=args.W_anch,
     )
 
+    anchoring = params.anchoring_metadata()
     tau_el, tau_Q = params.derived_timescales()
     print(f"L = {mesh_gen.L}, H = {mesh_gen.H}")
     print(f"tau_el (elastic relaxation) ~ {tau_el:.4g}")
@@ -115,8 +120,24 @@ def main():
     print(f"lambda_coupling           = {params.lambda_coupling:.4g}")
     print(f"d0                        = {params.d0:.4g}")
     print(f"epsilon0 = d0/(2L)         = {params.d0 / (2.0 * mesh_gen.L):.4g}")
+    print(f"Anchoring: {anchoring['type']}, W_anch = {anchoring['strength']}, WL/K = {anchoring['beta']}")
 
     mesh, cell_tags, facet_tags = mesh_gen.build_mesh()
+    if args.outdir is None and params.anchoring_mode != "hard":
+        from geometry_workflow import describe_mesh, run_or_reuse
+
+        mesh_targets = {name: getattr(mesh_gen, name) for name in
+                        ("LC_TIP", "LC_BULK", "R_REFINE", "R_TRANSITION")}
+        model = describe_mesh(mesh, facet_tags, version=mesh_gen.GEOMETRY_VERSION,
+                              height=mesh_gen.H, mesh_targets=mesh_targets)
+        result = run_or_reuse(Path("outputs/geometry_and_anchoring"), "cli", "", params,
+                              (mesh, cell_tags, facet_tags), model, execute=True)
+        print(f"Raw results: {result['raw']}")
+        return
+
+    output = Path(params.outdir)
+    if any((output / name).exists() for name in ("parameters.json", "fields.xdmf", "fields.h5", "snapshots")):
+        raise FileExistsError(f"Raw simulation data already exists in {output}. Choose a new --outdir.")
     run(params, mesh=mesh, cell_tags=cell_tags, facet_tags=facet_tags)
 
 

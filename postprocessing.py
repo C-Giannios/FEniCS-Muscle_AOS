@@ -19,6 +19,7 @@ import matplotlib.tri as mtri
 from matplotlib.animation import FFMpegWriter, PillowWriter
 from matplotlib.collections import LineCollection, PolyCollection
 from matplotlib.colors import ListedColormap, Normalize, to_rgb
+from matplotlib.lines import Line2D
 from matplotlib.path import Path as PlotPath
 import numpy as np
 import pandas as pd
@@ -265,6 +266,47 @@ class Postprocessor:
             ))
         return pd.DataFrame(records).set_index("t", drop=False)
 
+    @cached_property
+    def preferred_boundary_angle(self):
+        preferred = self.run["anchoring"].get("preferred_q")
+        if preferred is None or np.hypot(*preferred) == 0:
+            return None
+        return 0.5 * np.arctan2(preferred[1], preferred[0])
+
+    @cached_property
+    def boundary_diagnostics(self):
+        """Integrate the saved P1 Q trace on each reference wall."""
+        points, weights = np.polynomial.legendre.leggauss(8)
+        fraction = (1 + points) / 2
+        basis = np.column_stack((1 - fraction, fraction))
+        preferred = self.preferred_boundary_angle
+        records = []
+        for wall, edges in self.run["wall_facets"].items():
+            if not len(edges):
+                continue
+            edge_lengths = np.linalg.norm(self.coords[edges[:, 1]] - self.coords[edges[:, 0]], axis=1)
+            measure = edge_lengths[:, None] * weights / 2
+            length = edge_lengths.sum()
+            for frame in self.frames:
+                qxx = frame["Qxx"][edges] @ basis.T
+                qxy = frame["Qxy"][edges] @ basis.T
+                order = np.hypot(qxx, qxy)
+                valid = order >= self.options.low_s
+                valid_length = measure[valid].sum()
+                pennation = deviation = np.nan
+                if valid_length > 0:
+                    theta = 0.5 * np.arctan2(qxy[valid], qxx[valid])
+                    pennation = np.degrees(measure[valid] @ (np.pi / 2 - np.abs(theta)) / valid_length)
+                    if preferred is not None:
+                        phase = 2 * (theta - preferred)
+                        delta = 0.5 * np.abs(np.arctan2(np.sin(phase), np.cos(phase)))
+                        deviation = np.degrees(measure[valid] @ delta / valid_length)
+                records.append(dict(t=frame["t"], wall=wall, reference_length=length,
+                                    mean_pennation_deg=pennation, mean_abs_deviation_deg=deviation,
+                                    mean_S=np.sum(measure * order) / length,
+                                    low_order_fraction=measure[~valid].sum() / length))
+        return pd.DataFrame.from_records(records)
+
     def deformation_warning(self, frame):
         row = self.diagnostics.loc[frame["t"]]
         if min(row.min_detF, row.display_min_detF) <= 0:
@@ -437,14 +479,199 @@ def _finish_figure(fig, path, *, show, dpi):
         plt.close(fig)
 
 
-def save_diagnostics(post):
-    path = post.run["output"] / "diagnostics" / "saved_P1_diagnostics.csv"
+def _save_diagnostic_table(data, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as temp:
         staged = Path(temp) / path.name
-        post.diagnostics.to_csv(staged, index=False)
+        data.to_csv(staged, index=False)
         staged.replace(path)
     return path
+
+
+def save_diagnostics(post):
+    path = post.run["output"] / "diagnostics" / "saved_P1_diagnostics.csv"
+    return _save_diagnostic_table(post.diagnostics, path)
+
+
+def boundary_diagnostic_outputs(post, *, save, show, dpi):
+    data = post.boundary_diagnostics
+    if data.empty or not (save or show):
+        return []
+    directory = post.run["output"] / "diagnostics"
+    paths = []
+    if save:
+        paths.append(_save_diagnostic_table(data, directory / "wall_orientation.csv"))
+    fig, (pennation, order, deviation) = plt.subplots(3, 1, sharex=True, figsize=(7, 7), layout="constrained")
+    for wall, values in data.groupby("wall", sort=False):
+        pennation.plot(values.t, values.mean_pennation_deg, label=wall.capitalize())
+        order.plot(values.t, values.mean_S, label=wall.capitalize())
+        deviation.plot(values.t, values.mean_abs_deviation_deg, label=wall.capitalize())
+    preferred = post.preferred_boundary_angle
+    if preferred is not None:
+        angle = 90 - abs(np.degrees(preferred))
+        label = "Preferred" if post.run["anchoring"].get("boundary_tags") else "Reference"
+        pennation.axhline(angle, color=".4", linestyle="--", label=f"{label}, {angle:g}°")
+    pennation.set(ylabel="Mean pennation (°)", title=f"Angles use S ≥ {post.options.low_s:g}. Gaps indicate no valid samples.")
+    order.set(ylabel="Mean nematic order S")
+    deviation.set(xlabel="Time", ylabel="Mean absolute deviation (°)")
+    if preferred is None:
+        deviation.text(0.5, 0.5, "Preferred axis unavailable", transform=deviation.transAxes,
+                       ha="center", va="center")
+    pennation.legend()
+    order.legend()
+    path = directory / "wall_orientation.pdf" if save else None
+    _finish_figure(fig, path, show=show, dpi=dpi)
+    if path:
+        paths.append(path)
+    return paths
+
+
+def _sweep_history(post):
+    bulk = post.diagnostics
+    history = pd.DataFrame(dict(
+        t=bulk.t,
+        bulk_mean_abs_rotation_deg=np.degrees(bulk.masked_mean_abs_dtheta),
+        bulk_min_S=bulk.min_S,
+        bulk_max_S=bulk.max_S,
+        low_order_area_pct=100 * bulk.low_order_area_fraction,
+        min_detF=bulk.min_detF,
+        max_strain=bulk.max_strain,
+        inverted_area_pct=100 * bulk.inverted_area_fraction,
+    ))
+    walls = post.boundary_diagnostics
+    if walls.empty or set(walls.wall) != {"actuated", "fixed"}:
+        raise ValueError(f"Both wall traces are required for comparison at {post.run['raw']}")
+    for wall, readings in walls.groupby("wall"):
+        values = readings.set_index("t")
+        for column in ("mean_abs_deviation_deg", "mean_pennation_deg", "mean_S"):
+            history[f"{wall}_{column}"] = values[column].reindex(history.index)
+    return history
+
+
+def _sweep_figures(histories, summary, panels, shape, colors, directory, name, *, save, show, dpi):
+    rows, cols = shape
+    size = (3.4 * cols + 0.8, 2.45 * rows + 1.0)
+    time_fig, time_axes = plt.subplots(rows, cols, figsize=size, squeeze=False, sharex=True)
+    time_fig.subplots_adjust(left=0.11, right=0.97, bottom=0.12, top=0.80, wspace=0.47, hspace=0.64)
+    beta_fig, beta_axes = plt.subplots(rows, cols, figsize=size, squeeze=False, sharex=True)
+    beta_fig.subplots_adjust(left=0.11, right=0.97, bottom=0.12, top=0.80, wspace=0.47, hspace=0.64)
+    positive = summary.loc[summary.beta.gt(0)].sort_values("beta")
+    references = summary.loc[summary.anchoring_mode.isin(["free", "hard"])]
+    reference_styles = {"free": ":", "hard": "--"}
+    try:
+        for index, (time_ax, beta_ax) in enumerate(zip(time_axes.flat, beta_axes.flat)):
+            if index >= len(panels):
+                time_ax.set_visible(False)
+                beta_ax.set_visible(False)
+                continue
+            key, ylabel, title = panels[index]
+            for case, values in histories.items():
+                time_ax.plot(values.t, values[key], color=colors[case], linewidth=1.5)
+            beta_ax.set_xscale("log")
+            if not positive.empty:
+                beta_ax.plot(positive.beta, positive[key], color=".6", linewidth=1.15)
+                beta_ax.scatter(positive.beta, positive[key], c=[colors[case] for case in positive.case],
+                                s=24, zorder=3)
+            for row in references.itertuples(index=False):
+                value = getattr(row, key)
+                if np.isfinite(value):
+                    beta_ax.axhline(value, color=colors[row.case], linestyle=reference_styles[row.anchoring_mode])
+            for ax in (time_ax, beta_ax):
+                ax.set(ylabel=ylabel, title=title)
+                ax.grid(alpha=0.22)
+                if index + cols >= len(panels):
+                    ax.tick_params(labelbottom=True)
+            if index + cols >= len(panels):
+                time_ax.set_xlabel("Time")
+                beta_ax.set_xlabel("β = WL/K (log scale)")
+            if positive.empty:
+                beta_ax.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
+        paired = [(0, 1), (2, 3), (4, 5)] if name == "walls" else [(1, 2)]
+        for left, right in paired:
+            low, high = zip(time_axes.flat[left].get_ylim(), time_axes.flat[right].get_ylim())
+            for index in (left, right):
+                time_axes.flat[index].set_ylim(min(low), max(high))
+        for time_ax, beta_ax in zip(time_axes.flat, beta_axes.flat):
+            if time_ax.get_visible():
+                beta_ax.set_ylim(time_ax.get_ylim())
+        figure_title = "Wall orientation" if name == "walls" else "Bulk order and mechanical diagnostics"
+        time_fig.suptitle(f"{figure_title} over time", y=0.99)
+        beta_fig.suptitle(f"{figure_title} at final saved time", y=0.99)
+        labels = ["Free (β = 0)" if row.anchoring_mode == "free" else
+                  "Hard (Dirichlet)" if row.anchoring_mode == "hard" else f"β = {row.beta:g}"
+                  for row in summary.itertuples(index=False)]
+        for fig, final in ((time_fig, False), (beta_fig, True)):
+            handles = [Line2D([], [], color=colors[row.case],
+                              linestyle=reference_styles.get(row.anchoring_mode, "None") if final else "-",
+                              marker="o" if final and row.beta > 0 else None)
+                       for row in summary.itertuples(index=False)]
+            fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.93),
+                       ncol=min(5, len(labels)), frameon=False)
+        if positive.empty:
+            beta_fig.text(0.5, 0.015, "No completed cases with finite positive β.", ha="center")
+        paths = []
+        for fig, suffix in ((time_fig, "history"), (beta_fig, "final_vs_beta")):
+            path = directory / f"{name}_{suffix}.pdf" if save else None
+            _finish_figure(fig, path, show=show, dpi=dpi)
+            if path is not None:
+                paths.append(path)
+        return paths
+    finally:
+        plt.close(time_fig)
+        plt.close(beta_fig)
+
+
+def anchoring_sweep_diagnostics(raw_paths, case_order, output_root, sweep_dir, options, *,
+                                save, show, save_reports, dpi):
+    """Regenerate the comparison using completed, verified snapshots."""
+    from geometry_workflow import open_saved_run
+
+    if not raw_paths or not (save or show or save_reports):
+        return pd.DataFrame(), []
+    histories, records, paths = {}, [], []
+    for case, raw in raw_paths.items():
+        post = Postprocessor(open_saved_run(raw, output_root), options)
+        history = _sweep_history(post)
+        histories[case] = history
+        meta, anchor = post.run["metadata"], post.run["anchoring"]
+        mode = anchor["type"]
+        beta = 0.0 if mode == "free" else anchor.get("beta")
+        extrapolation = np.inf if mode == "free" else anchor.get("extrapolation_length")
+        qxx, qxy = anchor["preferred_q"]
+        records.append(dict(case=case, anchoring_mode=mode, beta=beta, W_anch=anchor["strength"],
+                            K=meta["K"], L=meta["L"], K_over_W=extrapolation,
+                            preferred_Qxx=qxx, preferred_Qxy=qxy, low_s_threshold=options.low_s,
+                            raw_path=str(raw), **history.iloc[-1].to_dict()))
+        if save_reports:
+            sweep_root = Path(sweep_dir).resolve()
+            case_dir = post.run["output"] if post.run["output"].is_relative_to(sweep_root) else sweep_root / case
+            path = case_dir / "diagnostics" / "parameters.pdf"
+            paths.append(diagnostic_report(post, "glyphs", save=True, show=False, dpi=dpi, output_path=path))
+    summary = pd.DataFrame.from_records(records)
+    for column in ("beta", "W_anch", "K_over_W"):
+        summary[column] = pd.to_numeric(summary[column])
+    directory = Path(sweep_dir) / "comparison"
+    if save:
+        paths.append(_save_diagnostic_table(summary, directory / "anchoring_summary.csv"))
+    if not (save or show):
+        return summary, paths
+    finite_cases = [case for case in case_order if case not in {"beta_0_free", "hard_anchoring"}]
+    colors = dict(zip(finite_cases, plt.get_cmap("viridis")(np.linspace(0.15, 0.8, len(finite_cases)))))
+    colors.update(beta_0_free="#b85516", hard_anchoring="#262626")
+    wall_panels = [(f"{wall}_{key}", ylabel, f"{wall.capitalize()} wall" if row == 0 else "")
+                   for row, (key, ylabel) in enumerate((
+                       ("mean_abs_deviation_deg", "Mean absolute deviation (°)"),
+                       ("mean_pennation_deg", "Mean pennation (°)"), ("mean_S", "Mean nematic order S")))
+                   for wall in ("actuated", "fixed")]
+    bulk_panels = [(key, ylabel, "") for key, ylabel in (
+        ("bulk_mean_abs_rotation_deg", "Mean absolute bulk rotation (°)"),
+        ("bulk_min_S", "Minimum bulk S"), ("bulk_max_S", "Maximum bulk S"),
+        ("low_order_area_pct", "Low-order area (%)"), ("min_detF", "Minimum det(F)"),
+        ("max_strain", "Maximum P1 strain norm"), ("inverted_area_pct", "Inverted area (%)"))]
+    for panels, shape, name in ((wall_panels, (3, 2), "walls"), (bulk_panels, (2, 4), "bulk_mechanics")):
+        paths.extend(_sweep_figures(histories, summary, panels, shape, colors, directory, name,
+                                    save=save, show=show, dpi=dpi))
+    return summary, paths
 
 
 def static_figures(post, times, modes, fields, *, presentation, save, show, dpi):
@@ -572,9 +799,15 @@ def export_animations(post, modes, formats, *, presentation, fps, dpi, save, sho
     if save:
         folder.mkdir(parents=True, exist_ok=True)
     style = "presentation" if presentation else "annotated"
+    prefix = "orientation"
+    if any(parent.name.endswith("_G4_anchoring_sweep") for parent in folder.parents):
+        from geometry_workflow import sweep_case_name
+
+        anchor = post.run["anchoring"]
+        prefix = sweep_case_name(anchor.get("beta"))
     paths = []
     for mode in modes:
-        outputs = {fmt: folder / f"orientation_{mode}_{style}.{fmt}" for fmt in formats}
+        outputs = {fmt: folder / f"{prefix}_{mode}_{style}.{fmt}" for fmt in formats}
         with ExitStack() as cleanup:
             staged = {}
             for fmt, output in outputs.items():
@@ -640,7 +873,7 @@ def _initial_values(frame, low_s):
     return q_values, f"{pennation:.4g}°", f"{np.degrees(theta[0]):.4g}°"
 
 
-def diagnostic_report(post, mode, *, save, show, dpi):
+def diagnostic_report(post, mode, *, save, show, dpi, output_path=None):
     """One-page companion report using this run's verified files and diagnostics."""
     if not (save or show):
         return None
@@ -694,7 +927,8 @@ def diagnostic_report(post, mode, *, save, show, dpi):
     text(32, 36, f"NEMATIC ORIENTATION   /   {mode}", 9, teal, True)
     text(563, 36, description, 8.5, muted, False, "right")
     text(32, 60, str(run["label"])[:66], 16, ink, True)
-    text(32, 82, f"{len(post.times)} saved frames    |    t = {post.times[0]:g} to {last['t']:g}", 8.5, muted)
+    text(32, 82, f"{run['model_stage']}    |    {len(post.times)} saved frames    |    "
+         f"t = {post.times[0]:g} to {last['t']:g}", 8.5, muted)
 
     section(103, "Model and loading parameters")
     columns(120,
@@ -711,14 +945,31 @@ def diagnostic_report(post, mode, *, save, show, dpi):
 
     section(191, "Undeformed geometry and boundary conditions")
     preferred = anchor.get("preferred_q")
+    preferred_order = anchor.get("preferred_order")
+    preferred_pennation = anchor.get("preferred_pennation_deg")
     if preferred is not None:
         qxx, qxy = preferred
         preferred = f"{qxx:g} / {qxy:g}"
-        if np.hypot(qxx, qxy) > 0:
-            preferred += f" ({np.degrees(0.5 * np.arctan2(qxy, qxx)):.4g}°)"
+        if preferred_order is None:
+            preferred_order = np.hypot(qxx, qxy)
+        if post.preferred_boundary_angle is not None:
+            angle = np.degrees(post.preferred_boundary_angle)
+            preferred += f" ({angle:.4g}°)"
+            if preferred_pennation is None:
+                preferred_pennation = 90 - abs(angle)
     elif "preferred_angle_deg" in anchor:
         preferred = f"{anchor['preferred_angle_deg']:g}°"
     strength = anchor.get("strength")
+    strength_values = "Unavailable"
+    if anchor["type"] == "hard":
+        strength_values = "N/A (Dirichlet)"
+    elif strength is not None:
+        beta, extrapolation = anchor.get("beta"), anchor.get("extrapolation_length")
+        beta_text = f"{beta:g}" if beta is not None else "Unavailable"
+        length_text = f"{extrapolation:g}" if extrapolation is not None else "Unavailable"
+        if strength == 0 and meta["K"] > 0:
+            length_text = "∞"
+        strength_values = f"{strength:g} / {beta_text} / {length_text}"
     targets = g["mesh_targets"]
     reference = g.get("anatomical_reference")
     reference_dimensions = "Unavailable"
@@ -737,23 +988,28 @@ def diagnostic_report(post, mode, *, save, show, dpi):
               or anatomical.endswith("°") else anatomical), ("Initial Qxx / Qxy / S", q_values),
              ("Mechanical BC", meta["bc_mode"]), ("Orientational anchoring", anchor["type"]),
              ("Preferred boundary Q or angle", preferred or "Unavailable"),
-             ("Anchoring strength", f"{strength:g}" if strength is not None else
-              ("N/A (hard)" if anchor["type"] == "hard" else "Unavailable")),
+             ("W / WL/K / K/W", strength_values),
              ("Gmsh tip / bulk target sizes", f"{targets['LC_TIP']:.4g} / {targets['LC_BULK']:.4g}"
               if {"LC_TIP", "LC_BULK"} <= targets.keys() else "Unavailable"),
              ("Gmsh refine / transition radii", f"{targets['R_REFINE']:.4g} / {targets['R_TRANSITION']:.4g}"
               if {"R_REFINE", "R_TRANSITION"} <= targets.keys() else "Unavailable")])
     bc = (r"At $x=0$, the whole wall follows $u=(0,d(t))$. The wall at $x=L$ is fixed. Other edges are traction-free."
           if original else r"The wall at $x=0$ is fixed. A smooth profile moves the distal segment at $x=L$.")
-    text(32, 317, bc, 8.4)
+    if preferred_order is not None and preferred_pennation is not None:
+        tags = ", ".join(str(tag) for tag in anchor.get("boundary_tags", ()))
+        if "boundary_tags" in anchor and not tags:
+            tags = "none"
+        text(32, 316, f"Preferred order {preferred_order:g}   |   Preferred anatomical pennation "
+             f"{preferred_pennation:g}°   |   Anchored tags {tags or 'unavailable'}", 8.4, muted)
+    text(32, 328, bc, 8.4)
     if original:
         law = (r"$d(t)=d_0\sin(\pi t/T)$ up to $T/2$. Loading stops before unloading." if peak
                else r"$d(t)=d_0\sin(\pi t/T)$ for $0\leq t\leq T$, then zero.")
-        text(32, 329, law, 8.4)
+        text(32, 340, law, 8.4)
 
-    section(342, "Final saved orientation")
-    text(563, 342, f"Saved t = {last['t']:g}", 8.5, muted, False, "right")
-    ax = fig.add_axes([32 / 595, 1 - 460 / 842, 531 / 595, 106 / 842])
+    section(355, "Final saved orientation")
+    text(563, 355, f"Saved t = {last['t']:g}", 8.5, muted, False, "right")
+    ax = fig.add_axes([32 / 595, 1 - 460 / 842, 531 / 595, 93 / 842])
     text(32, 471, f"Horizontal view, display rotation only   |   Deformation scale {options.deformation_scale:g}", 8.4, muted)
     box(32, 479, 9, 9, LOW_ORDER_COLOR)
     text(47, 484, f"Light grey marks unreliable orientation where S or interpolated |Q| is below {options.low_s:g}.", 8.4)
@@ -793,7 +1049,9 @@ def diagnostic_report(post, mode, *, save, show, dpi):
     text(32, 774, "Sources", 8.5, teal, True)
     text(32, 789, "Saved parameters, XDMF mesh and NPZ snapshots from this run", 8.3, muted)
     text(32, 805, f"H source: {g['H_source']}   |   Raw folder: {run['raw'].name}"[:115], 8.3, muted)
-    path = run["output"] / "diagnostics" / f"orientation_{mode}_parameters.pdf" if save else None
+    path = None
+    if save:
+        path = output_path if output_path is not None else run["output"] / "diagnostics" / f"orientation_{mode}_parameters.pdf"
     try:
         try:
             post.draw_orientation(ax, last, mode, presentation=True)

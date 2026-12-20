@@ -16,7 +16,7 @@ The corotation implementation is retained, but lambda_coupling must be zero
 in the current model.
 
 Material and loading parameters are passed in via Params (see
-run_simulation.py). The initial Q and hard anchoring are defined here.
+run_simulation.py). The initial Q also defines the wall anchoring preference.
 """
 from dataclasses import asdict, dataclass, field
 import json
@@ -74,6 +74,28 @@ class Params:
     # Output
     outdir: str = "output"
 
+    anchoring_mode: str = "hard"
+    W_anch: float = 0.05
+
+    def anchoring_metadata(self):
+        """Return the effective orientational boundary conditions for this run."""
+        if self.anchoring_mode not in ("hard", "weak", "free"):
+            raise ValueError("Anchoring mode must be hard, weak, or free")
+        if not (math.isfinite(self.W_anch) and self.W_anch >= 0):
+            raise ValueError("W_anch must be finite and nonnegative")
+        strength = {"hard": None, "weak": self.W_anch, "free": 0.0}[self.anchoring_mode]
+        beta = extrapolation = None
+        if strength is not None and math.isfinite(self.K) and self.K > 0:
+            beta = strength * mesh_gen.L / self.K
+            if strength > 0:
+                extrapolation = self.K / strength
+        return dict(HARD_ANCHORING, type=self.anchoring_mode, strength=strength,
+                    beta=beta, extrapolation_length=extrapolation,
+                    preferred_order=INITIAL_ORDER, preferred_pennation_deg=mesh_gen.PENNATION_DEG,
+                    preferred_director_deg=math.degrees(INITIAL_DIRECTOR_RAD),
+                    boundary_tags=(HARD_ANCHORING["boundary_tags"]
+                                   if self.anchoring_mode == "hard" or strength else []))
+
     def derived_timescales(self):
         L = mesh_gen.L
         tau_el = self.xi * L**2 / self.E
@@ -95,6 +117,7 @@ def distal_profile(y, length):
 
 
 def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
+    anchoring = p.anchoring_metadata()
     if p.bc_mode not in ("original", "distal_longitudinal"):
         raise ValueError("Only original and distal_longitudinal BCs are implemented")
     if p.bc_mode == "distal_longitudinal":
@@ -186,13 +209,14 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
     bcs_u = [bc_act_u, bc_fix_u]
 
     # ------------------------------------------------------------------
-    # Boundary conditions -- nematic (both walls anchored to the initial Q)
+    # Boundary conditions -- nematic (preferred tensor on the lateral walls)
     # ------------------------------------------------------------------
-    Q_anchor = fem.Constant(mesh, PETSc.ScalarType(HARD_ANCHORING["preferred_q"]))
+    Q_anchor = fem.Constant(mesh, PETSc.ScalarType(anchoring["preferred_q"]))
     bcs_Q = []
-    for tag in HARD_ANCHORING["boundary_tags"]:
-        dofs = fem.locate_dofs_topological(QS, fdim, facet_tags.find(tag))
-        bcs_Q.append(fem.dirichletbc(Q_anchor, dofs, QS))
+    if p.anchoring_mode == "hard":
+        for tag in anchoring["boundary_tags"]:
+            dofs = fem.locate_dofs_topological(QS, fdim, facet_tags.find(tag))
+            bcs_Q.append(fem.dirichletbc(Q_anchor, dofs, QS))
 
     # ------------------------------------------------------------------
     # State functions
@@ -263,6 +287,13 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
     a_Q = ufl.inner(Q_trial, q_test) * ufl.dx \
         + dt_c * Gamma_c * K_c * ufl.inner(ufl.grad(Q_trial), ufl.grad(q_test)) * ufl.dx
     L_Q = (rhs_xx * q_test[0] + rhs_xy * q_test[1]) * ufl.dx
+    if p.anchoring_mode == "weak" and p.W_anch > 0:
+        ds = ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags)
+        W_c = fem.Constant(mesh, PETSc.ScalarType(p.W_anch))
+        coefficient = dt_c * Gamma_c * W_c
+        for tag in anchoring["boundary_tags"]:
+            a_Q += coefficient * ufl.inner(Q_trial, q_test) * ds(tag)
+            L_Q += coefficient * ufl.inner(Q_anchor, q_test) * ds(tag)
 
     # ------------------------------------------------------------------
     # Output fields (CG1 interpolants of derived quantities)
@@ -293,7 +324,8 @@ def run(p: Params, mesh=None, cell_tags=None, facet_tags=None, verbose=True):
         parameters["initial_S"] = INITIAL_ORDER
         parameters["initial_pennation_deg"] = mesh_gen.PENNATION_DEG
         parameters["initial_director_deg"] = math.degrees(INITIAL_DIRECTOR_RAD)
-        parameters["anchoring"] = HARD_ANCHORING
+        parameters["W_anch"] = anchoring["strength"]
+        parameters["anchoring"] = anchoring
         with open(os.path.join(p.outdir, "parameters.json"), "w", encoding="utf-8") as f:
             json.dump(parameters, f, indent=2)
             f.write("\n")

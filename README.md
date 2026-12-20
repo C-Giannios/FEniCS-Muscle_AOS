@@ -107,10 +107,20 @@ uncoupled bulk equilibrium magnitude.
 - **Mechanics**: `u = (0, d(t))` on `actuated` (uniform translation, so the
   edge stays straight); `u = 0` on `fixed`; traction-free on `free`.
   `d(t) = d0 · sin(πt/T)` for `t ∈ [0,T]`, `0` afterward.
-- **Nematic**: `(Qxx,Qxy) = (-1/2, √3/2)` (60° from solver x, 30° anatomical
-  pennation) on both `actuated` and `fixed`. The `free` edges have homogeneous
-  Neumann conditions.
-- **Initial**: `u(x,0)=0` and uniform `Q` equal to the prescribed wall tensor.
+- The preferred wall tensor has `(Qxx,Qxy) = (-1/2, √3/2)` (60° from solver x,
+  30° anatomical pennation). `hard` prescribes this tensor on `actuated` and
+  `fixed`. `weak` imposes `K ∂Q/∂n + W_anch (Q - Q_D) = 0` on those reference
+  facets through a quadratic full-tensor surface energy. `free` and `weak`
+  with `W_anch = 0` give zero normal gradient. The two `free` edges always
+  have zero normal gradient.
+- The initial state has `u(x,0)=0` and uniform `Q = Q_D` in all three modes.
+
+In weak mode the implicit nematic solve adds `dt * Gamma * W_anch` times the
+boundary mass form to the left-hand side and the preferred-Q boundary load
+to the right-hand side. With `beta = W_anch * L / K`, the notebook converts
+the dimensionless input using `W_anch = beta * K / L`. The command-line
+driver accepts `--anchoring_mode weak --W_anch 0.05`. Hard anchoring is the
+solver default.
 
 ## Numerical scheme
 
